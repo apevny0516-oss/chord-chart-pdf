@@ -92,10 +92,10 @@ def test_bad_tab_is_an_error(bad):
 
 # ----- rhythm layout -----
 
-def test_rhythm_events_beam_eighths_in_pairs():
-    ev = R.rhythm_events(["8>", "8", "8", "8>", "4", "r4"])
-    assert [e.beam for e in ev] == [0, 0, 1, 1, None, None]
-    assert [e.accent for e in ev] == [True, False, False, True, False, False]
+def test_eighths_beside_a_quarter_beam_by_beat():
+    ev = R.rhythm_events(["4", "8>", "8", "8", "8>", "r4"])
+    assert [e.beam for e in ev] == [None, 0, 0, 1, 1, None]
+    assert [e.accent for e in ev] == [False, True, False, False, True, False]
     assert ev[5].rest and not ev[4].rest
 
 
@@ -144,7 +144,7 @@ def test_render_everything_together(tmp_path):
                         "||: E | % | A | Am r4 r2 :||\n" + TAB[len("[BRIDGE]\n"):] +
                         "G | C(fermata) ||\nscale D min pent: 1:5,8 2:6,8 3:5,7\n-> VERSE")
     assert pages == 1
-    for s in ["w/ palm muting", "simile...", "PM", "D min pent", "12", "Am", "VERSE"]:
+    for s in ["w/ palm muting", "simile...", "P.M.", "D min pent", "12", "Am", "Verse"]:
         assert s in text, s
     assert "fermata" not in text and "r4" not in text and "8>" not in text
 

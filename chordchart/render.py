@@ -1,88 +1,51 @@
-"""Draw a Chart as a letter-size PDF."""
+"""Draw a Chart as a letter-size PDF in the Satin Slate style."""
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Callable
 
-from reportlab.lib.colors import HexColor, black
+from reportlab.lib.colors import white
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen.canvas import Canvas
 
 from .diagrams import draw_diagram, shapes_for
 from .model import Bar, BarLine, Chart, Roadmap, ScaleDiagram, Section, Tab
 from .neck import draw_scale, scale_height
-from .notation import REST_DOT_W, REST_W, draw_fermata, draw_rest, draw_rhythm, rhythm_events, rhythm_width
+from .notation import HEAD, REST_DOT_W, REST_W, draw_fermata, draw_rest, draw_rhythm, length, rhythm_events, rhythm_width
 from .parser import ChartError
 from .tab import column_width, draw_tab, tab_height
 from .text import ARROW, BOLD, REGULAR, draw_text, pretty, width
+from .theme import CARD_LINE, CARD_RADIUS, INK, INK_SOFT, MUTED, SLATE, TAG_BG
 
 PAGE_W, PAGE_H = letter
-MARGIN = 0.6 * 72
+OUTER = 42.0                 # page edge to card edge
+CARD_PAD = 12.0
+MARGIN = OUTER + CARD_PAD    # page edge to what's inside a card
 CONTENT_W = PAGE_W - 2 * MARGIN
-
-# Section boxes are coloured by what the section is, so a student can find it by colour.
-SECTION_COLORS = {
-    "verse": "#FFF27A",        # yellow
-    "prechorus": "#A8F08A",    # green
-    "chorus": "#8EC9FF",       # blue
-    "postchorus": "#7FE8D8",   # teal
-    "bridge": "#D6A8FF",       # purple
-    "instrumental": "#FFC27A", # orange: interlude, solo, break
-    "tag": "#FFB3D1",          # pink
-    "intro": "#FFFFFF",        # intro and outro are left uncoloured
-}
-LABEL_COLORS = {"A": "#FFF27A", "B": "#7DF3FF", "C": "#FF8AF3", "D": "#A8F08A"}   # plain letter labels
-OTHER_COLOR = "#DDDDDD"
-CAPO_GREEN = HexColor("#5BB12F")
-GREY = HexColor("#444444")
+CARD_PAD_V = 6.0             # above and below a card's contents, never shrinks
+CARD_PAD_FLEX = 6.0          # ... plus this, which does
+CARD_GAP = 3.0               # between cards, never shrinks
+CARD_GAP_FLEX = 9.0
+LOGO = os.path.join(os.path.dirname(__file__), "assets", "ap-logo.png")
 
 CHORD_SIZE = 20
 MIN_CHORD_SIZE = 7
 BAR_H = 28          # height of a barline
+ROW_TAIL = 6.0      # space under a row
 FERMATA_LIFT = 9
 EXTRAS_H = 13       # room above a row for "x4" and ending brackets
 DIAGRAM_W = 56
 DIAGRAM_GAP = 6
-MIN_SCALE = 0.2
+MIN_SCALE = 0.05
 
 
-def section_kind(text: str) -> str | None:
-    """Which kind of section a name like 'Pre-Chorus 2' or 'VERSE' is, or None."""
-    t = re.sub(r"[\d_\-]+", " ", text.lower()).strip()
-    t = re.sub(r"\s+", " ", t)
-    squashed = t.replace(" ", "")
-    if squashed.startswith("prechorus"):
-        return "prechorus"
-    if squashed.startswith("postchorus"):
-        return "postchorus"
-    for kind, words in (("chorus", ("chorus", "refrain", "hook")), ("verse", ("verse",)),
-                        ("bridge", ("bridge",)), ("intro", ("intro", "outro", "coda", "ending")),
-                        ("instrumental", ("interlude", "instrumental", "solo", "break")),
-                        ("tag", ("tag",))):
-        if any(t.startswith(w) for w in words):
-            return kind
-    return None
-
-
-def section_color(label: str, name: str = "") -> HexColor:
-    """Box colour: by the section's name if it has a known type, else its label, else by letter."""
-    for text in (name, label):
-        kind = section_kind(text) if text else None
-        if kind:
-            return HexColor(SECTION_COLORS[kind])
-    if re.fullmatch(r"[A-Za-z]\d*", label):
-        return HexColor(LABEL_COLORS.get(label[0].upper(), OTHER_COLOR))
-    return HexColor(OTHER_COLOR)
-
-
-def label_colors(chart: Chart) -> dict[str, HexColor]:
-    """Colour of each section label, for the boxes drawn in roadmap lines."""
-    colors: dict[str, HexColor] = {}
-    for section in chart.sections:
-        if section.label and section.label not in colors:
-            colors[section.label] = section_color(section.label, section.name)
-    return colors
+def display_label(label: str) -> str:
+    """How a section label reads in its pill: 'PRE-CHORUS 2' -> 'Pre-Chorus 2', 'A1' stays."""
+    if len(re.sub(r"[^A-Za-z]", "", label)) < 3 or not label.isupper():
+        return label
+    return re.sub(r"[A-Z][A-Z']*", lambda m: m.group(0).capitalize(), label)
 
 
 def fitted_font_size(chords: list[str], slot_width: float, base: float = CHORD_SIZE) -> float:
@@ -99,6 +62,9 @@ class Block:
     flex: float                       # spacing that shrinks to fit a page
     draw: Callable[[Canvas, float, float], None]   # (canvas, y_top, scale)
     keep_with_next: bool = False
+    tail: float = 0.0                 # how much of `fixed`, and again of `flex`, is space below;
+                                      # dropped at the end of a card, which has its own padding
+    card: int = 0                     # blocks with the same number share a card
 
     def height(self, scale: float) -> float:
         return self.fixed + self.flex * scale
@@ -106,15 +72,12 @@ class Block:
 
 # ---------- section header ----------
 
-def _draw_label_box(c: Canvas, label: str, color: HexColor, x: float, y_bottom: float, h: float, size: float) -> float:
-    w = _label_box_w(label, h, size)
-    c.setFillColor(color)
-    c.setStrokeColor(black)
-    c.setLineWidth(1.5)
-    c.rect(x, y_bottom, w, h, stroke=1, fill=1)
-    c.setFillColor(black)
-    c.setFont(BOLD, size)
-    c.drawCentredString(x + w / 2, y_bottom + (h - size * 0.72) / 2, label)
+def _draw_pill(c: Canvas, label: str, x: float, y_bottom: float, h: float, size: float) -> float:
+    w = _pill_w(label, size)
+    c.setFillColor(TAG_BG)
+    c.roundRect(x, y_bottom, w, h, h / 2, stroke=0, fill=1)
+    c.setFillColor(SLATE)
+    draw_text(c, display_label(label), x + w / 2, y_bottom + (h - size * 0.7) / 2, BOLD, size, "center")
     return w
 
 
@@ -122,14 +85,16 @@ STRUM_SCALE = 0.85
 
 
 HEADER_ROW_H = 20.0
+PILL_SIZE = 10.0
+NAME_SIZE = 12.0
 NOTE_SIZE = 9.5
 
 
 def _part_width(section: Section, part: str) -> float:
     if part == "label":
-        return _label_box_w(section.label, 18, 12) + 8
+        return _pill_w(section.label, PILL_SIZE) + 8
     if part == "name":
-        return min(width(section.name.upper(), BOLD, 11), CONTENT_W) + 8
+        return min(width(section.name, BOLD, NAME_SIZE), CONTENT_W) + 8
     if part == "strum":
         return 8 + rhythm_width(section.strum, STRUM_SCALE) + 4
     return min(width(section.strum_note, REGULAR, NOTE_SIZE), CONTENT_W)
@@ -153,43 +118,37 @@ def header_rows(section: Section) -> list[list[str]]:
     return rows
 
 
-def _section_header(section: Section, first: bool) -> Block | None:
+def _section_header(section: Section) -> Block | None:
     rows = header_rows(section)
     if not rows:
         return None
     if section.strum and _part_width(section, "strum") > CONTENT_W:
         raise ChartError(f"the strum pattern in section '{section.label or section.name or 'at the top'}' "
                          "is too long for the page; shorten it to one bar")
-    gap = 0 if first else 12
     accents = bool(section.strum) and any(">" in t or t.rstrip("~")[-1] in "du" for t in section.strum)
     heights = [HEADER_ROW_H + (5 if accents and "strum" in row else 0) for row in rows]
 
     def draw(c: Canvas, y: float, s: float) -> None:
-        row_top = y - gap * s
+        row_top = y
         for row, h in zip(rows, heights):
             bottom = row_top - 18
             x = MARGIN
             for part in row:
-                c.setFillColor(black)
-                c.setStrokeColor(black)
                 if part == "label":
-                    _draw_label_box(c, section.label, section_color(section.label, section.name), x, bottom, 18, 12)
+                    _draw_pill(c, section.label, x, bottom, 18, PILL_SIZE)
                 elif part == "name":
-                    text = section.name.upper()
-                    c.setFillColor(GREY)
-                    c.setFont(BOLD, _shrink(text, BOLD, 11, CONTENT_W))
-                    c.drawString(x, bottom + 5, text)
+                    c.setFillColor(INK)
+                    draw_text(c, section.name, x, bottom + 5, BOLD, _shrink(section.name, BOLD, NAME_SIZE, CONTENT_W))
                 elif part == "strum":
                     draw_rhythm(c, section.strum, x + 8, bottom + 2, STRUM_SCALE)
                 else:
-                    c.setFillColor(GREY)
-                    c.setFont(REGULAR, _shrink(section.strum_note, REGULAR, NOTE_SIZE, CONTENT_W))
-                    c.drawString(x, bottom + 5, section.strum_note)
+                    c.setFillColor(INK_SOFT)
+                    draw_text(c, section.strum_note, x, bottom + 5, REGULAR,
+                              _shrink(section.strum_note, REGULAR, NOTE_SIZE, CONTENT_W))
                 x += _part_width(section, part)
             row_top -= h
-        c.setFillColor(black)
 
-    return Block(sum(heights), gap + 4, draw, keep_with_next=True)
+    return Block(sum(heights), 4, draw, keep_with_next=True)
 
 
 # ---------- bar rows ----------
@@ -304,6 +263,14 @@ def _plan_chunk(bars: list[Bar], per_line: int) -> list[Row]:
     return [row]
 
 
+def section_bars_per_line(section: Section, per_line: int) -> int:
+    """A section that is one short line of bars spreads across its card."""
+    lines = [item for item in section.items if isinstance(item, BarLine)]
+    if len(lines) == 1 and 2 <= len(lines[0].bars) < per_line:
+        return len(lines[0].bars)
+    return per_line
+
+
 def plan_rows(line: BarLine, per_line: int) -> list[Row]:
     bars = line.bars
     chunks = [bars] if len(bars) <= per_line + 2 else [
@@ -312,12 +279,12 @@ def plan_rows(line: BarLine, per_line: int) -> list[Row]:
 
 
 def _thin(c: Canvas, x: float, y0: float, y1: float) -> None:
-    c.setLineWidth(1.1)
+    c.setLineWidth(0.9)
     c.line(x, y0, x, y1)
 
 
 def _thick(c: Canvas, x: float, y0: float, y1: float) -> None:
-    c.setLineWidth(3)
+    c.setLineWidth(2.6)
     c.line(x, y0, x, y1)
 
 
@@ -334,12 +301,28 @@ def _draw_simile(c: Canvas, cx: float, baseline: float) -> None:
     c.circle(cx + 6, baseline + 3, 1.9, stroke=0, fill=1)
 
 
+RHYTHM_K = 1.3
+RHYTHM_H = 27.0
+
+
+def _draw_bar_rhythm(c: Canvas, tokens: list[str], left: float, right: float, y: float) -> None:
+    """A rhythm spread over its bar in time, shrunk if the notes would touch."""
+    events = rhythm_events(tokens)
+    unit = (right - left) / sum(map(length, events))
+    k = min(RHYTHM_K, unit * min(map(length, events)) / (HEAD * 1.2))
+    draw_rhythm(c, tokens, left, y, k, xs=[left + e.pos * unit for e in events])
+
+
 def _bar_row(row: Row) -> Block:
     bars = row.bars
     has_fermata = any(i.endswith(FERMATA) for b in bars for i in b.chords)
     has_marks = any(b.ending or b.repeat_count for b in bars)
     lift = FERMATA_LIFT if has_fermata and has_marks else 0    # marks move up, clear of the fermata
-    extras = (EXTRAS_H if has_fermata or has_marks else 0) + lift
+    rhythms = [t for b in bars for t in b.rhythm or []]
+    rhythm_y = (FERMATA_LIFT + 3 if has_fermata else 0) + (12 if any(re.search("[>du]", t) for t in rhythms) else 5)
+    if rhythms:
+        lift = rhythm_y + RHYTHM_H - 5
+    extras = (EXTRAS_H if has_marks or (has_fermata and not rhythms) else 0) + lift
     edges = [MARGIN]
     for w in row.widths:
         edges.append(edges[-1] + w)
@@ -348,8 +331,8 @@ def _bar_row(row: Row) -> Block:
         top = y - extras - 6 * s
         bottom = top - BAR_H
         baseline = bottom + 7
-        c.setStrokeColor(black)
-        c.setFillColor(black)
+        c.setStrokeColor(INK)
+        c.setFillColor(INK)
         for i, bar in enumerate(bars):
             x0, x1 = edges[i], edges[i + 1]
             # left edge
@@ -372,7 +355,8 @@ def _bar_row(row: Row) -> Block:
             # chords
             pad_l, pad_r = _pads(bar)
             left, right = x0 + pad_l, x1 - pad_r
-            slot = (right - left) / len(bar.chords)
+            if bar.rhythm:
+                _draw_bar_rhythm(c, bar.rhythm, x0 + 9, x1 - 4, top + rhythm_y)
             xs = item_positions(bar, left, right, row.size)
             for k, item in enumerate(bar.chords):
                 sx = xs[k]
@@ -416,7 +400,7 @@ def _bar_row(row: Row) -> Block:
                 c.setFont(BOLD, 8.5)
                 c.drawString(bx0 + 4, by - 8.5, ", ".join(str(n) for n in bar.ending) + ".")
 
-    return Block(BAR_H + 6 + extras, 12, draw)
+    return Block(BAR_H + ROW_TAIL + extras, 12, draw, tail=ROW_TAIL)
 
 
 # ---------- roadmap ----------
@@ -426,8 +410,8 @@ ROADMAP_INDENT = 2
 ROADMAP_LINE_H = 16
 
 
-def _label_box_w(label: str, h: float, size: float) -> float:
-    return max(h + 4, width(label, BOLD, size) + 10)
+def _pill_w(label: str, size: float) -> float:
+    return max(size * 2.2, width(display_label(label), BOLD, size) + size * 1.7)
 
 
 def _run_width(run: Run) -> float:
@@ -435,7 +419,7 @@ def _run_width(run: Run) -> float:
     if kind == "arrow":
         return width(ARROW, BOLD, 13) + 7
     if kind == "label":
-        return _label_box_w(value, 16, 10.5) + 7
+        return _pill_w(value, 9.5) + 7
     return width(value, REGULAR, 11) + 7
 
 
@@ -473,23 +457,22 @@ def roadmap_lines(item: Roadmap, labels: set[str]) -> list[list[Run]]:
     return lines
 
 
-def _roadmap(item: Roadmap, colors: dict[str, HexColor]) -> Block:
-    lines = roadmap_lines(item, set(colors))
+def _roadmap(item: Roadmap, labels: set[str]) -> Block:
+    lines = roadmap_lines(item, labels)
 
     def draw(c: Canvas, y: float, s: float) -> None:
-        c.setFillColor(black)
         for n, runs in enumerate(lines):
             bottom = y - 3 * s - 16 - n * ROADMAP_LINE_H * 1.15
             x = MARGIN + ROADMAP_INDENT
             for kind, value in runs:
                 if kind == "arrow":
-                    c.setFont(BOLD, 13)
-                    c.drawString(x, bottom + 3.5, ARROW)
+                    c.setFillColor(SLATE)
+                    draw_text(c, ARROW, x, bottom + 3.5, BOLD, 13)
                 elif kind == "label":
-                    _draw_label_box(c, value, colors.get(value, HexColor(OTHER_COLOR)), x, bottom, 16, 10.5)
+                    _draw_pill(c, value, x, bottom, 16, 9.5)
                 else:
-                    c.setFont(REGULAR, 11)
-                    c.drawString(x, bottom + 4, value)
+                    c.setFillColor(INK_SOFT)
+                    draw_text(c, value, x, bottom + 4, REGULAR, 11)
                 x += _run_width((kind, value))
 
     return Block(18 + (len(lines) - 1) * ROADMAP_LINE_H * 1.15, 8, draw)
@@ -498,7 +481,10 @@ def _roadmap(item: Roadmap, colors: dict[str, HexColor]) -> Block:
 # ---------- header ----------
 
 TITLE_SIZE = 24.0
-ARTIST_SIZE = 13.0
+TITLE_TRACK = -0.015
+ARTIST_SIZE = 9.0
+ARTIST_TRACK = 0.06          # small capitals line, spaced like the site's labels
+CAPO_SIZE = 11.0
 MIN_HEADER_TITLE = 18.0   # below this, diagrams leave the header band
 
 
@@ -511,31 +497,33 @@ class HeaderPlan:
     artist_size: float
 
 
-def _shrink(text: str | None, font: str, size: float, avail: float, floor: float = 1.0) -> float:
-    while text and size > floor and width(text, font, size) > avail:
+def _shrink(text: str | None, font: str, size: float, avail: float, floor: float = 1.0, track: float = 0.0) -> float:
+    while text and size > floor and width(text, font, size, track) > avail:
         size -= 0.5
     return size
 
 
 def subtitle(chart: Chart) -> str | None:
-    """Artist, key and tempo on one line, e.g. 'Taylor Swift  ·  Key: C  ·  Tempo: 94 bpm'."""
-    parts = [chart.artist] if chart.artist else []
+    """Artist, key, tempo and tuning, e.g. 'TAYLOR SWIFT · KEY: F♯m · TEMPO: 94 BPM'."""
+    parts = [chart.artist.upper()] if chart.artist else []
     if chart.key:
-        parts.append(f"Key: {pretty(chart.key)}")
+        parts.append(f"KEY: {pretty(chart.key)}")      # not upper case: F#m is not F#M
     if chart.tempo:
-        parts.append(f"Tempo: {chart.tempo} bpm")
-    return "  \u00b7  ".join(parts) if parts else None
+        parts.append(f"TEMPO: {chart.tempo} BPM")
+    if chart.tuning:
+        parts.append(chart.tuning.upper())
+    return " \u00b7 ".join(parts) if parts else None
 
 
 def header_plan(chart: Chart, shapes) -> HeaderPlan:
-    capo_w = width(f"Capo {chart.capo}", BOLD, 15) + 16 if chart.capo is not None else 0.0
-    full_right = PAGE_W - MARGIN
+    capo_w = _pill_w(f"Capo {chart.capo}", CAPO_SIZE) + 16 if chart.capo is not None else 0.0
+    full_right = PAGE_W - OUTER
 
     def plan(in_header: bool, right: float) -> HeaderPlan:
-        title_w = right - capo_w - MARGIN
+        title_w = right - capo_w - OUTER
         return HeaderPlan(in_header, right,
                           _shrink(chart.title, BOLD, TITLE_SIZE, title_w), title_w,
-                          _shrink(subtitle(chart), REGULAR, ARTIST_SIZE, right - MARGIN))
+                          _shrink(subtitle(chart), REGULAR, ARTIST_SIZE, right - OUTER, track=ARTIST_TRACK))
 
     strip = len(shapes) * (DIAGRAM_W + DIAGRAM_GAP) - DIAGRAM_GAP
     if shapes and strip + DIAGRAM_GAP <= CONTENT_W * 0.5:
@@ -547,7 +535,7 @@ def header_plan(chart: Chart, shapes) -> HeaderPlan:
 
 def _draw_header(c: Canvas, chart: Chart, shapes) -> float:
     """Draw title block and chord diagrams. Returns the y where content starts."""
-    top = PAGE_H - MARGIN
+    top = PAGE_H - OUTER
     if not (chart.title or subtitle(chart) or chart.capo is not None or shapes):
         return top
     hp = header_plan(chart, shapes)
@@ -557,43 +545,41 @@ def _draw_header(c: Canvas, chart: Chart, shapes) -> float:
         for i, shape in enumerate(shapes):
             diagram_h = draw_diagram(c, shape, x + i * (DIAGRAM_W + DIAGRAM_GAP), top, DIAGRAM_W)
     if chart.capo is not None:
-        c.setFillColor(CAPO_GREEN)
-        c.setFont(BOLD, 15)
-        c.drawRightString(hp.right, top - 21, f"Capo {chart.capo}")
-    c.setFillColor(black)
+        text = f"Capo {chart.capo}"
+        _draw_pill(c, text, hp.right - _pill_w(text, CAPO_SIZE), top - 23, 20, CAPO_SIZE)
     text_h = 0.0
     if chart.title:
-        c.setFont(BOLD, hp.title_size)
-        c.drawString(MARGIN, top - 22, chart.title)
+        c.setFillColor(INK)
+        draw_text(c, chart.title, OUTER, top - 20, BOLD, hp.title_size, track=TITLE_TRACK)
         text_h = 28
     if subtitle(chart):
-        c.setFillColor(GREY)
-        draw_text(c, subtitle(chart), MARGIN, top - text_h - 14, REGULAR, hp.artist_size)
-        c.setFillColor(black)
-        text_h += 20
+        c.setFillColor(MUTED)
+        draw_text(c, subtitle(chart), OUTER, top - text_h - 10, REGULAR, hp.artist_size, track=ARTIST_TRACK)
+        text_h += 14
     if chart.capo is not None:
         text_h = max(text_h, 26)
-    y = top - max(text_h, diagram_h) - 8
+    y = top - max(text_h, diagram_h) - 12
     if shapes and not hp.diagrams_in_header:
-        per_row = int((CONTENT_W + DIAGRAM_GAP) // (DIAGRAM_W + DIAGRAM_GAP))
+        per_row = int((PAGE_W - 2 * OUTER + DIAGRAM_GAP) // (DIAGRAM_W + DIAGRAM_GAP))
         for start in range(0, len(shapes), per_row):
             h = 0.0
             for i, shape in enumerate(shapes[start:start + per_row]):
-                h = draw_diagram(c, shape, MARGIN + i * (DIAGRAM_W + DIAGRAM_GAP), y, DIAGRAM_W)
+                h = draw_diagram(c, shape, OUTER + i * (DIAGRAM_W + DIAGRAM_GAP), y, DIAGRAM_W)
             y -= h + 8
-    c.setStrokeColor(HexColor("#BBBBBB"))
-    c.setLineWidth(0.75)
-    c.line(MARGIN, y, PAGE_W - MARGIN, y)
-    c.setStrokeColor(black)
-    return y - 12
+    return y
 
 
-def _draw_footer(c: Canvas, chart: Chart) -> None:
+SMALL_LOGO, BIG_LOGO = 20.0, 36.0
+BOTTOM = 33.0                 # lowest a card may reach beside the small logo
+ROOMY_BOTTOM = 84.0           # ... and above the big one
+
+
+def _draw_footer(c: Canvas, chart: Chart, roomy: bool) -> None:
+    size, y = (BIG_LOGO, 36.0) if roomy else (SMALL_LOGO, 11.0)
+    c.drawImage(LOGO, PAGE_W - OUTER - size, y, size, size, mask="auto")
     if chart.footer:
-        c.setFillColor(GREY)
-        c.setFont(REGULAR, 9)
-        c.drawCentredString(PAGE_W / 2, MARGIN - 4, chart.footer)
-        c.setFillColor(black)
+        c.setFillColor(MUTED)
+        draw_text(c, chart.footer, PAGE_W / 2, 18, REGULAR, 9, "center")
 
 
 # ---------- top level ----------
@@ -609,22 +595,48 @@ def _tab_block(item: Tab) -> Block:
 
 
 def _blocks(chart: Chart) -> list[Block]:
-    colors = label_colors(chart)
+    """Everything below the header, in order. Each section's blocks share a card."""
+    labels = {section.label for section in chart.sections if section.label}
     blocks: list[Block] = []
-    for section in chart.sections:
-        header = _section_header(section, first=not blocks)
+    for n, section in enumerate(chart.sections):
+        start = len(blocks)
+        per_line = section_bars_per_line(section, chart.bars_per_line)
+        header = _section_header(section)
         if header:
             blocks.append(header)
         for item in section.items:
             if isinstance(item, Roadmap):
-                blocks.append(_roadmap(item, colors))
+                blocks.append(_roadmap(item, labels))
             elif isinstance(item, ScaleDiagram):
                 blocks.append(_scale_block(item))
             elif isinstance(item, Tab):
                 blocks.append(_tab_block(item))
             else:
-                blocks.extend(_bar_row(row) for row in plan_rows(item, chart.bars_per_line))
+                blocks.extend(_bar_row(row) for row in plan_rows(item, per_line))
+        for block in blocks[start:]:
+            block.card = n
+        if len(blocks) > start and blocks[-1].tail:
+            blocks[-1].fixed -= blocks[-1].tail
+            blocks[-1].flex -= blocks[-1].tail
     return blocks
+
+
+def _draw_card(c: Canvas, top: float, bottom: float) -> None:
+    c.setStrokeColor(CARD_LINE)
+    c.setFillColor(white)
+    c.setLineWidth(0.75)
+    c.roundRect(OUTER, bottom, PAGE_W - 2 * OUTER, top - bottom, CARD_RADIUS, stroke=1, fill=0)
+
+
+def _fit(blocks: list[Block], room: float) -> float | None:
+    """How far to tighten the spacing (1 = not at all) so the chart fits `room`, or None."""
+    cards = len({b.card for b in blocks})
+    fixed = sum(b.fixed for b in blocks) + cards * 2 * CARD_PAD_V + (cards - 1) * CARD_GAP
+    flex = sum(b.flex for b in blocks) + cards * 2 * CARD_PAD_FLEX + (cards - 1) * CARD_GAP_FLEX
+    if fixed + flex <= room:
+        return 1.0
+    scale = (room - fixed) / flex if flex > 0 else 0.0
+    return scale if scale >= MIN_SCALE else None
 
 
 def render(chart: Chart, out_path: str) -> None:
@@ -634,27 +646,35 @@ def render(chart: Chart, out_path: str) -> None:
     c.setTitle(chart.title or "Chord chart")
     if chart.artist:
         c.setAuthor(chart.artist)
-    bottom = MARGIN + (12 if chart.footer else 0)
     y = _draw_header(c, chart, shapes)
-    _draw_footer(c, chart)
+    roomy = _fit(blocks, y - ROOMY_BOTTOM) == 1.0
+    bottom = ROOMY_BOTTOM if roomy else BOTTOM
+    scale = _fit(blocks, y - bottom) or 1.0
+    pad = CARD_PAD_V + CARD_PAD_FLEX * scale
+    _draw_footer(c, chart, roomy)
 
-    # Tighten spacing so a chart that nearly fits one page does fit.
-    fixed = sum(b.fixed for b in blocks)
-    flex = sum(b.flex for b in blocks)
-    scale = 1.0
-    if fixed + flex > y - bottom and flex > 0:
-        fit = (y - bottom - fixed) / flex
-        if fit >= MIN_SCALE:
-            scale = fit
-
+    card_top: float | None = None          # top of the open card, None between cards
     for i, block in enumerate(blocks):
-        need = block.height(scale)
-        if block.keep_with_next and i + 1 < len(blocks):
+        opens = i == 0 or blocks[i - 1].card != block.card
+        if opens and card_top is not None:
+            _draw_card(c, card_top, y - pad)
+            y -= pad + CARD_GAP + CARD_GAP_FLEX * scale
+            card_top = None
+        need = block.height(scale) + pad + (pad if opens else 0)
+        if block.keep_with_next and i + 1 < len(blocks) and blocks[i + 1].card == block.card:
             need += blocks[i + 1].height(scale)
         if y - need < bottom - 0.01:
+            if card_top is not None:       # the section carries on in a new card overleaf
+                _draw_card(c, card_top, y - pad)
+                card_top = None
             c.showPage()
-            _draw_footer(c, chart)
-            y = PAGE_H - MARGIN
+            _draw_footer(c, chart, roomy)
+            y = PAGE_H - OUTER
+        if card_top is None:
+            card_top = y
+            y -= pad
         block.draw(c, y, scale)
         y -= block.height(scale)
+    if card_top is not None:
+        _draw_card(c, card_top, y - pad)
     c.save()

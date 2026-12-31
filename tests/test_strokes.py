@@ -40,4 +40,4 @@ def test_strokes_render(tmp_path):
     out = tmp_path / "s.pdf"
     render(parse(f"title: T\nstrum: {PATTERN}\n\n[INTRO]\nC | G |"), str(out))
     r = PdfReader(out)
-    assert len(r.pages) == 1 and "INTRO" in r.pages[0].extract_text()
+    assert len(r.pages) == 1 and "Intro" in r.pages[0].extract_text()

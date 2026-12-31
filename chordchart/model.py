@@ -12,6 +12,7 @@ class Bar:
     repeat_count: int | None = None
     ending: tuple[int, ...] | None = None
     final: bool = False
+    rhythm: list[str] | None = None     # tokens written above the bar
 
 
 @dataclass
@@ -47,6 +48,7 @@ class Chart:
     capo: int | None = None
     key: str | None = None
     tempo: str | None = None     # digits, e.g. "94"
+    tuning: str | None = None    # e.g. "Standard tuning"
     footer: str | None = None
     bars_per_line: int = 4
     sections: list[Section] = field(default_factory=list)

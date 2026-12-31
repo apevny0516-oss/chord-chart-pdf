@@ -15,7 +15,7 @@ def test_actor_renders_one_page(tmp_path):
     r = PdfReader(out)
     text = r.pages[0].extract_text()
     assert len(r.pages) == 1
-    for s in ["Actor", "Conan Gray", "Capo 4", "VERSE 2", "CHORUS", "BRIDGE",
+    for s in ["Actor", "CONAN GRAY", "Capo 4", "Verse 2", "Chorus", "Bridge",
               "E7", "G/B", "Dm", "x4", "doesn't resolve to C"]:
         assert s in text, s
 
@@ -33,7 +33,7 @@ def test_long_chart_paginates(tmp_path):
     r = PdfReader(out)
     assert len(r.pages) >= 2
     all_text = "".join(p.extract_text() for p in r.pages)
-    assert all(f"PART {i}" in all_text for i in range(40))
+    assert all(f"Part {i}" in all_text for i in range(40))
 
 
 def test_crowded_bar_fits():
@@ -65,7 +65,7 @@ def test_key_and_tempo_in_header(tmp_path):
     out = tmp_path / "k.pdf"
     render(c, str(out))
     first_lines = PdfReader(out).pages[0].extract_text().splitlines()[:3]
-    assert any("Taylor Swift" in ln and "Key: C" in ln and "Tempo: 94 bpm" in ln for ln in first_lines)
+    assert any("TAYLOR SWIFT" in ln and "KEY: C" in ln and "TEMPO: 94 BPM" in ln for ln in first_lines)
 
 
 def test_key_tempo_without_artist_and_bpm_not_doubled(tmp_path):
@@ -73,7 +73,7 @@ def test_key_tempo_without_artist_and_bpm_not_doubled(tmp_path):
     out = tmp_path / "k2.pdf"
     render(c, str(out))
     text = PdfReader(out).pages[0].extract_text()
-    assert "Tempo: 120 bpm" in text and "bpm bpm" not in text and "Key: F" in text
+    assert "TEMPO: 120 BPM" in text and "BPM BPM" not in text and "KEY: F♯m" in text
 
 
 def test_bad_tempo_is_an_error():

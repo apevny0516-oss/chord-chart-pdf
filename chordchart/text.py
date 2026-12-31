@@ -1,90 +1,71 @@
 """Fonts and chord-name typography shared by the renderer and diagrams.
 
-Text is set in Inter (bundled, SIL Open Font License), the free font closest to Apple's San
-Francisco. Inter has no sharp/flat signs, so those two characters are drawn from DejaVu Sans
-when it is installed, and fall back to plain '#' and 'b' otherwise.
+Text is set in DM Sans, the Satin Slate typeface. Sharp and flat signs come from a small symbol
+font, and any other character DM Sans lacks (arrows, some accented letters) comes from Inter.
+All three are bundled under the SIL Open Font License, so charts look the same on every machine.
 """
 from __future__ import annotations
 
 import os
 import re
-from typing import NamedTuple
+from itertools import groupby
 
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 
 FONT_DIR = os.path.join(os.path.dirname(__file__), "fonts")
-_DEJAVU = "/usr/share/fonts/truetype/dejavu"
-SYMBOL_CHARS = "♯♭"          # sharp, flat
-SYMBOL_SCALE = 0.92                    # DejaVu's signs are a little large next to Inter
+REGULAR, BOLD, SYMBOLS = "DMSans", "DMSans-Bold", "ChartSymbols"
+_FALLBACK = {REGULAR: "Inter", BOLD: "Inter-Bold"}
+ARROW = "\u2192"
+SYMBOL_CHARS = "\u266f\u266d"      # sharp, flat
+SYMBOL_SCALE = 0.92
 
-
-class Fonts(NamedTuple):
-    regular: str
-    bold: str
-    arrow: str
-    accidentals: bool                  # real sharp/flat signs available
-    symbols: dict                      # text font -> font that draws the sharp/flat signs
-
-
-def load_fonts(font_dir: str = FONT_DIR, dejavu_dir: str = _DEJAVU) -> Fonts:
-    def ttf(name: str, folder: str, file: str) -> bool:
-        path = os.path.join(folder, file)
-        if not os.path.exists(path):
-            return False
-        pdfmetrics.registerFont(TTFont(name, path))
-        return True
-
-    has_dejavu = (ttf("ChartSymbols", dejavu_dir, "DejaVuSans.ttf")
-                  and ttf("ChartSymbols-Bold", dejavu_dir, "DejaVuSans-Bold.ttf"))
-    symbols = {"Inter": "ChartSymbols", "Inter-Bold": "ChartSymbols-Bold",
-               "ChartSans": "ChartSymbols", "ChartSans-Bold": "ChartSymbols-Bold"}
-    if ttf("Inter", font_dir, "Inter-Regular.ttf") and ttf("Inter-Bold", font_dir, "Inter-Bold.ttf"):
-        return Fonts("Inter", "Inter-Bold", "→", has_dejavu, symbols)
-    if has_dejavu:                      # DejaVu has every glyph we need
-        ttf("ChartSans", dejavu_dir, "DejaVuSans.ttf")
-        ttf("ChartSans-Bold", dejavu_dir, "DejaVuSans-Bold.ttf")
-        return Fonts("ChartSans", "ChartSans-Bold", "→", True, symbols)
-    return Fonts("Helvetica", "Helvetica-Bold", "->", False, {})
-
-
-_FONTS = load_fonts()
-REGULAR, BOLD, ARROW = _FONTS.regular, _FONTS.bold, _FONTS.arrow
-UNICODE = _FONTS.accidentals
+for _name, _file in ((REGULAR, "DMSans-Regular"), (BOLD, "DMSans-Bold"), (SYMBOLS, "ChartSymbols"),
+                     ("Inter", "Inter-Regular"), ("Inter-Bold", "Inter-Bold")):
+    pdfmetrics.registerFont(TTFont(_name, os.path.join(FONT_DIR, _file + ".ttf")))
 
 
 def pretty(chord: str) -> str:
-    """Chord name with real sharp/flat signs when a font can draw them."""
-    if not _FONTS.accidentals:
-        return chord
-    chord = chord.replace("#", "♯")
-    chord = re.sub(r"(?<=[A-G])b", "♭", chord)
-    return re.sub(r"b(?=\d)", "♭", chord)
+    """Chord name with real sharp and flat signs."""
+    chord = chord.replace("#", "\u266f")
+    chord = re.sub(r"(?<=[A-G])b", "\u266d", chord)
+    return re.sub(r"b(?=\d)", "\u266d", chord)
+
+
+def _font_for(ch: str, font: str) -> str:
+    if ch in SYMBOL_CHARS:
+        return SYMBOLS
+    if ord(ch) in pdfmetrics.getFont(font).face.charToGlyph:
+        return font
+    return _FALLBACK.get(font, font)
 
 
 def _runs(text: str, font: str, size: float) -> list[tuple[str, str, float]]:
-    """Split text into (piece, font, size) so sharp/flat signs come from the symbol font."""
-    symbol_font = _FONTS.symbols.get(font)
-    if not symbol_font or not any(ch in text for ch in SYMBOL_CHARS):
-        return [(text, font, size)]
-    return [(piece, symbol_font if piece[0] in SYMBOL_CHARS else font,
-             size * SYMBOL_SCALE if piece[0] in SYMBOL_CHARS else size)
-            for piece in re.findall(f"[{SYMBOL_CHARS}]+|[^{SYMBOL_CHARS}]+", text)]
+    """Split text into (piece, font, size), each piece in a font that has its characters."""
+    return [("".join(chars), f, size * SYMBOL_SCALE if f == SYMBOLS else size)
+            for f, chars in groupby(text, key=lambda ch: _font_for(ch, font))]
 
 
-def width(text: str, font: str, size: float) -> float:
-    return sum(pdfmetrics.stringWidth(piece, f, s) for piece, f, s in _runs(text, font, size))
+def width(text: str, font: str, size: float, track: float = 0.0) -> float:
+    """Width in points. `track` is extra letter spacing as a fraction of the size."""
+    return sum(pdfmetrics.stringWidth(piece, f, s) for piece, f, s in _runs(text, font, size)) \
+        + track * size * len(text)
 
 
 text_width = width
 
 
-def draw_text(c, text: str, x: float, y: float, font: str, size: float, align: str = "left") -> None:
+def draw_text(c, text: str, x: float, y: float, font: str, size: float, align: str = "left",
+              track: float = 0.0) -> None:
     """Draw text at (x, y) in the canvas's current fill colour. align: left, center or right."""
-    total = width(text, font, size)
+    total = width(text, font, size, track)
     x -= {"left": 0.0, "center": total / 2, "right": total}[align]
     t = c.beginText(x, y)              # one text object, so copy/paste keeps "F♯m" together
+    if track:
+        t.setCharSpace(track * size)
     for piece, f, s in _runs(text, font, size):
         t.setFont(f, s)
         t.textOut(piece)
+    if track:
+        t.setCharSpace(0)
     c.drawText(t)

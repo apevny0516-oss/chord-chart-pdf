@@ -4,6 +4,7 @@ from __future__ import annotations
 from .model import Chart, Shape
 from .parser import ChartError
 from .text import BOLD, REGULAR, draw_text, pretty
+from .theme import FRET, INK, MAPLE, MUTED, STANDARD, root_of
 
 _SHAPES = {
     "C": ("x32010", "-32-1-"), "A": ("x02220", "--123-"), "Am": ("x02210", "--231-"),
@@ -46,6 +47,12 @@ def barres(shape: Shape) -> list[tuple[int, int, int, str]]:
     return found
 
 
+def root_strings(shape: Shape) -> set[int]:
+    """Indexes (low E first) of the strings that sound the chord's root."""
+    root = root_of(shape.name)
+    return {i for i, f in enumerate(shape.frets) if f != "x" and (STANDARD[i] + int(f)) % 12 == root}
+
+
 def draw_diagram(canvas, shape: Shape, x: float, y: float, width: float) -> float:
     """Draw a diagram with its top-left corner at (x, y). Returns the height used."""
     frets = [None if ch == "x" else int(ch) for ch in shape.frets]
@@ -58,23 +65,27 @@ def draw_diagram(canvas, shape: Shape, x: float, y: float, width: float) -> floa
     top = y - name_size * 1.25 - gap * 0.95  # nut line
 
     canvas.saveState()
-    canvas.setFillColorRGB(0, 0, 0)
-    canvas.setStrokeColorRGB(0, 0, 0)
+    roots = root_strings(shape)
+    canvas.setFillColor(INK)
     draw_text(canvas, pretty(shape.name), x + width / 2, y - name_size, BOLD, name_size, "center")
 
-    canvas.setLineWidth(0.6)
+    canvas.setStrokeColor(FRET)
+    canvas.setLineWidth(0.75)
     for i in range(6):
         canvas.line(left + i * gap, top, left + i * gap, top - fret_h * FRETS_SHOWN)
     for j in range(FRETS_SHOWN + 1):
         canvas.line(left, top - j * fret_h, left + 5 * gap, top - j * fret_h)
+    canvas.setStrokeColor(INK)
     if base == 1:
         canvas.setLineWidth(2.2)
         canvas.line(left - 0.3, top, left + 5 * gap + 0.3, top)
     else:
+        canvas.setFillColor(MUTED)
         canvas.setFont(REGULAR, gap * 0.85)
         canvas.drawRightString(left - gap * 0.5, top - fret_h * 0.5 - gap * 0.3, f"{base}fr")
+        canvas.setFillColor(INK)
 
-    r = gap * 0.38
+    r = gap * 0.42
     mark_y = top + gap * 0.5
     barred: dict[int, str] = {}       # string index -> finger label ("" = covered, no label)
     for fret, lo, hi, finger in barres(shape):
@@ -88,23 +99,26 @@ def draw_diagram(canvas, shape: Shape, x: float, y: float, width: float) -> floa
                 barred[i] = finger if i == lo else ""
     for i, f in enumerate(frets):
         cx = left + i * gap
+        color = MAPLE if i in roots else INK
         if f is None:
             d = gap * 0.24
+            canvas.setStrokeColor(MUTED)
             canvas.setLineWidth(0.9)
             canvas.line(cx - d, mark_y - d, cx + d, mark_y + d)
             canvas.line(cx - d, mark_y + d, cx + d, mark_y - d)
         elif f == 0:
-            canvas.setLineWidth(0.8)
+            canvas.setStrokeColor(color)
+            canvas.setLineWidth(1.1 if i in roots else 0.8)
             canvas.circle(cx, mark_y, gap * 0.26, stroke=1, fill=0)
         else:
             cy = top - (f - base + 0.5) * fret_h
-            if i not in barred:
+            canvas.setFillColor(color)
+            if i not in barred or i in roots:
                 canvas.circle(cx, cy, r, stroke=0, fill=1)
             finger = barred.get(i, shape.fingers[i] if shape.fingers else "-")
             if finger.isdigit():
                 canvas.setFillColorRGB(1, 1, 1)
                 canvas.setFont(BOLD, r * 1.35)
                 canvas.drawCentredString(cx, cy - r * 0.48, finger)
-                canvas.setFillColorRGB(0, 0, 0)
     canvas.restoreState()
     return (y - top) + fret_h * FRETS_SHOWN + gap * 0.4

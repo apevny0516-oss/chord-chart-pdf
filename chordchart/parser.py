@@ -10,7 +10,7 @@ class ChartError(ValueError):
     pass
 
 
-HEADER_KEYS = {"title", "artist", "capo", "key", "tempo", "footer", "bars_per_line"}
+HEADER_KEYS = {"title", "artist", "capo", "key", "tempo", "tuning", "footer", "bars_per_line"}
 _TOKEN = re.compile(r"\s*(\|\|:|:\|\||\|\||\||\{[\d,\s]+:|\}|[^\s|{}:]+)")
 _SECTION = re.compile(r"^\[([^\]]+)\]\s*(.*)$")
 _DIAGRAM = re.compile(r"^diagram\s+(\S+)\s*:\s*(.*)$")
@@ -30,12 +30,17 @@ _TAB_CHARS = set("-0123456789|:hpbsxrtvHPBSXTV/\\~()<>^.*= ")
 _GROUP = re.compile(r"\(([^()|{}]*)\)")
 _FERMATA = "(fermata)"
 _STRUM = re.compile(r"^strum\s*:\s*(.*)$")
+_RHYTHM = re.compile(r"^rhythm\s*:\s*(.*)$")
 _SCALE = re.compile(r"^scale\s+([^:]+?)\s*:\s*(.*)$")
 
 
 def is_rhythm_token(tok: str) -> bool:
     m = RHYTHM_TOKEN.match(tok)
     return bool(m) and not (m.group(1) and (m.group(4) or m.group(5) or m.group(6)))
+
+
+def is_chord(text: str) -> bool:
+    return bool(_CHORD.match(text))
 
 
 def _canonical_item(tok: str) -> str | None:
@@ -74,6 +79,26 @@ def _parse_strum(n: int, rest: str) -> tuple[list[str], str | None]:
     return tokens, note
 
 
+def _parse_rhythm(n: int, rest: str) -> list[list[str] | None]:
+    """One rhythm per bar, split by '|'. '%' repeats the last one; an empty bar has none."""
+    cells = rest.strip().strip("|").split("|")
+    out: list[list[str] | None] = []
+    for cell in cells:
+        tokens = cell.split()
+        if tokens == ["%"]:
+            if not out:
+                raise _err(n, "'%' has no rhythm before it to repeat")
+            out.append(out[-1])
+            continue
+        for tok in tokens:
+            if not is_rhythm_token(tok):
+                raise _err(n, f"'{tok}' isn't a rhythm value (use 1 2 4 8 16, '.' dotted, '>' accent, 'r' rest)")
+        out.append(tokens or None)
+    if not any(out):
+        raise _err(n, "rhythm needs values for each bar, e.g. 'rhythm: 8 8 8 8 4 r4 | %'")
+    return out
+
+
 def _parse_scale(n: int, name: str, rest: str) -> ScaleDiagram:
     dots: dict[int, list[int]] = {}
     first = last = None
@@ -101,7 +126,7 @@ def _parse_scale(n: int, name: str, rest: str) -> ScaleDiagram:
 def _looks_like_chart(line: str) -> bool:
     """True when a line inside a tab block is really the chart carrying on."""
     line = line.strip().replace("\u2192", "->")
-    if line.startswith(("[", "->", "diagrams:", "tab:")) or _STRUM.match(line) or _SCALE.match(line) \
+    if line.startswith(("[", "->", "diagrams:", "tab:")) or _STRUM.match(line) or _RHYTHM.match(line) or _SCALE.match(line) \
             or _DIAGRAM.match(line):
         return True
     body = re.sub(r"^(\|\|:|\|)\s*", "", line)
@@ -253,6 +278,7 @@ def parse(text: str) -> Chart:
     chart = Chart()
     section: Section | None = None
     repeat_open = False
+    rhythm: tuple[int, list[list[str] | None]] | None = None    # waiting for its bar line
     raw_lines = text.splitlines()
 
     def current() -> Section:
@@ -267,6 +293,15 @@ def parse(text: str) -> Chart:
         n, line = i + 1, raw_lines[i].strip()
         i += 1
         if not line:
+            continue
+        if rhythm and (line.startswith(("[", "->", "\u2192", "tab:", "diagram", "strum")) or _SCALE.match(line)):
+            raise _err(rhythm[0], "the bars for a rhythm line go right under it")
+        m = _RHYTHM.match(line)
+        if m:
+            if rhythm:
+                raise _err(rhythm[0], "the bars for a rhythm line go right under it")
+            current()
+            rhythm = (n, _parse_rhythm(n, m.group(1)))
             continue
         m = _DIAGRAM.match(line)
         if m:
@@ -339,7 +374,15 @@ def parse(text: str) -> Chart:
             prev.bars[-1].repeat_count = int(m.group(1) or m.group(2))
             continue
         bars, repeat_open = _parse_bars(n, line, repeat_open)
+        if rhythm:
+            if len(rhythm[1]) != len(bars):
+                raise _err(rhythm[0], f"rhythm covers {len(rhythm[1])} bars but the line under it has {len(bars)}")
+            for bar, tokens in zip(bars, rhythm[1]):
+                bar.rhythm = tokens
+            rhythm = None
         current().items.append(BarLine(bars))
+    if rhythm:
+        raise _err(rhythm[0], "the bars for a rhythm line go right under it")
     if not chart.sections:
         raise _err(max(1, len(raw_lines)), "chart has no sections")
     return chart
