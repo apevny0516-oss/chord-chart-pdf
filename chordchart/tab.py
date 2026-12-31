@@ -103,6 +103,13 @@ def column_width(tab: Tab, avail: float) -> float | None:
     return col if col >= floor else None
 
 
+def fret_center(bodies: list[str], start: int, text: str) -> float:
+    """Centre column of a fret number; 10 over 8 lines up on the 8 when both start together."""
+    if any(re.match(r"\d(?!\d)", b[start:]) and not b[start - 1:start].isdigit() for b in bodies):
+        return start + 0.5
+    return start + len(text) / 2
+
+
 def draw_tab(c, tab: Tab, x: float, y: float, avail: float) -> float:
     """Draw with the top-left corner at (x, y). Returns the height used."""
     col = column_width(tab, avail)
@@ -208,7 +215,7 @@ def draw_tab(c, tab: Tab, x: float, y: float, avail: float) -> float:
         for m in re.finditer(r"\d+|[^-|:\s\d]", body):
             text = m.group(0)
             font, size = (BOLD, 11) if text.isdigit() else (REGULAR, 8)
-            mid = left + (m.start() + len(text) / 2) * col
+            mid = left + fret_center(bodies, m.start(), text) * col
             w = width(text, font, size)
             c.setFillColor(white)
             c.rect(mid - w / 2 - 1.5, ly - 4.5, w + 3, 9, stroke=0, fill=1)

@@ -123,3 +123,10 @@ def test_every_example_stays_on_one_page(name, tmp_path):
     out = tmp_path / "x.pdf"
     R.render(parse(open(f"examples/{name}.chart").read()), str(out))
     assert len(PdfReader(out).pages) == 1
+
+
+def test_a_two_digit_fret_lines_up_with_the_note_under_it():
+    from chordchart.tab import fret_center
+    stacked = ["|--10--12--|", "|--8-------|"]
+    assert fret_center(stacked, 3, "10") == fret_center(stacked, 3, "8") == 3.5
+    assert fret_center(stacked, 7, "12") == 8          # alone, it is centred on its own two columns
